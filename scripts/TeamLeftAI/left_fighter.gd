@@ -1,5 +1,5 @@
 extends Unit
-
+#=KEEP==========================================================
 const LeftAI = preload("res://scripts/TeamLeftAI/left_ai.gd")
 
 enum State { IDLE, CHASE }
@@ -8,10 +8,12 @@ var fsm: LeftAI.StateMachine = LeftAI.StateMachine.new()
 var ability_tree: LeftAI.DecisionNode
 
 func _ready() -> void:
+	# State Machine
 	fsm.add_state(State.IDLE, _idle_update, _idle_enter)
 	fsm.add_state(State.CHASE, _chase_update, _chase_enter)
 	fsm.change_state(State.IDLE)
 
+	# Decision Tree
 	ability_tree = LeftAI.DecisionNode.question(_is_low_health,
 		LeftAI.DecisionNode.action(_test_retreat),
 		LeftAI.DecisionNode.action(_test_attack))
@@ -19,7 +21,9 @@ func _ready() -> void:
 func _physics_process(delta: float) -> void:
 	# Checks that apply in every state go here, before fsm.update().
 	fsm.update(delta)
+#===============================================================
 
+#=EDIT==========================================================
 func _idle_enter() -> void:
 	print("Fighter %d entered IDLE" % int(position.y))
 
