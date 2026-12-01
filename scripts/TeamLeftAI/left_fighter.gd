@@ -1,10 +1,48 @@
 extends Unit
 
+const LeftAI = preload("res://scripts/TeamLeftAI/left_ai.gd")
+
+enum State { IDLE, CHASE }
+
+var fsm: LeftAI.StateMachine = LeftAI.StateMachine.new()
+var ability_tree: LeftAI.DecisionNode
+
 func _ready() -> void:
-	pass
+	fsm.add_state(State.IDLE, _idle_update, _idle_enter)
+	fsm.add_state(State.CHASE, _chase_update, _chase_enter)
+	fsm.change_state(State.IDLE)
+
+	ability_tree = LeftAI.DecisionNode.question(_is_low_health,
+		LeftAI.DecisionNode.action(_test_retreat),
+		LeftAI.DecisionNode.action(_test_attack))
 
 func _physics_process(delta: float) -> void:
-	pass
+	# Checks that apply in every state go here, before fsm.update().
+	fsm.update(delta)
+
+func _idle_enter() -> void:
+	print("Fighter %d entered IDLE" % int(position.y))
+
+func _idle_update() -> void:
+	if fsm.time_in_state > 1.0:
+		fsm.change_state(State.CHASE)
+
+func _chase_enter() -> void:
+	print("Fighter %d entered CHASE" % int(position.y))
+	ability_tree.run()
+
+func _chase_update() -> void:
+	if fsm.time_in_state > 1.0:
+		fsm.change_state(State.IDLE)
+
+func _is_low_health() -> bool:
+	return current_health < 40.0
+
+func _test_retreat() -> void:
+	print("Fighter %d tree chose: retreat" % int(position.y))
+
+func _test_attack() -> void:
+	print("Fighter %d tree chose: attack" % int(position.y))
 
 # ====================================================
 # DO NOT MODIFY CODE BELOW.
