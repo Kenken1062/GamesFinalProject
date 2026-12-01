@@ -9,7 +9,7 @@ func _ready() -> void:
 func _physics_process(delta: float) -> void:
 	pass
 
-# -- Generic State Machine Classes --
+# -- Generic State Machine Class --
 ## Simple state machine. Each unit makes an enum of its states and gives each
 ## state an update function. The update function decides when to switch
 ## states by calling change_state().
@@ -44,6 +44,7 @@ class StateMachine:
 		time_in_state += delta
 		_update_funcs[current_state].call()
 
+# -- Decision Node Class --
 ## One node in a binary decision tree. A question node checks a condition and
 ## runs its true or false branch. An action node runs a function.
 class DecisionNode:
