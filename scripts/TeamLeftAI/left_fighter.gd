@@ -2,12 +2,11 @@ extends Unit
 #=KEEP==========================================================
 const LeftAI = preload("res://scripts/TeamLeftAI/left_ai.gd")
 
-enum State { FORMATION, CHASE, MELEE, RETREAT }
+enum State { CHASE, MELEE, RETREAT }
 
 const RETREAT_HP: float = 35.0
 const RETURN_HP: float = 70.0
 const MELEE_RANGE: float = 40.0
-const AGGRO_RADIUS: float = 150.0
 const GUARD_RADIUS: float = 150.0
 
 var fsm: LeftAI.StateMachine = LeftAI.StateMachine.new()
@@ -19,7 +18,7 @@ func _ready() -> void:
 	fsm.add_state(State.CHASE, _chase_update)
 	fsm.add_state(State.MELEE, _melee_update)
 	fsm.add_state(State.RETREAT, _retreat_update)
-	fsm.change_state(State.FORMATION)
+	fsm.change_state(State.CHASE)
 
 	# Decision Tree - creating action nodes
 	var finisher: LeftAI.DecisionNode = LeftAI.DecisionNode.question(
