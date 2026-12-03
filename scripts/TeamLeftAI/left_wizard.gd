@@ -1,169 +1,314 @@
 extends Unit
 
+const LeftAI = preload("res://scripts/TeamLeftAI/left_ai.gd")
+
+enum State { FORMATION, POSITION, ATTACK, KITE, RETREAT }
+
 # Tuning Constants
-const ALIGN_TOLERANCE: float = 20.0
-const CLUSTER_RADIUS: float = 50.0
-const CLUSTER_MIN_ENEMIES: int = 2
-const LAST_ENEMIES: int = 3
+const RETREAT_HP: float = 35.0
+const RETURN_HP: float = 70.0
 const KITE_RADIUS: float = 90.0
+const KITE_CLEAR_RADIUS: float = 130.0
 const STANDOFF_MIN: float = 220.0
 const STANDOFF_MAX: float = 300.0
-const MOVE_DEADBAND: float = 5.0
+const STANDOFF_MARGIN: float = 40.0
+const ALIGN_TOLERANCE: float = 20.0
+const ALIGN_EXIT: float = 30.0
+const SLOT_BACK_OFFSET: float = 130.0
+const SLOT_SPACING: float = 40.0
+const CLUSTER_RADIUS: float = 50.0
+const LAST_ENEMIES: int = 3
 
+var fsm: LeftAI.StateMachine = LeftAI.StateMachine.new()
+var ability_tree: LeftAI.DecisionNode
 var target: Unit = null
-var dir: Vector2 = Vector2.ZERO
-var fireball_dir: Vector2 = Vector2.ZERO
-var decision_tree: RefCounted = null
+
 
 func _ready() -> void:
-	pass
+	# State Machine
+	fsm.add_state(State.FORMATION, _formation_update)
+	fsm.add_state(State.POSITION, _position_update)
+	fsm.add_state(State.ATTACK, _attack_update)
+	fsm.add_state(State.KITE, _kite_update)
+	fsm.add_state(State.RETREAT, _retreat_update)
+	fsm.change_state(State.FORMATION)
+	
+	# Decision Tree building nodes from the leaves up
+	var wait: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_nothing)
+	var fireball_cluster_leaf: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_fireball_cluster)
+	var lightning_leaf: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_lightning)
+	var fireball_single_leaf: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_fireball_single)
+	
+	# Q4: Is fireball ready and 3 or less enemies left?
+	var last_enemies: LeftAI.DecisionNode = LeftAI.DecisionNode.question(_can_fireball_few_enemies, fireball_single_leaf, wait)
+	# Q3: Is lightning ready?
+	var lightning: LeftAI.DecisionNode = LeftAI.DecisionNode.question(_can_lightning, lightning_leaf, last_enemies)
+	# Q2: Is fireball ready and 2+ enemies within range of target?
+	var fireball: LeftAI.DecisionNode = LeftAI.DecisionNode.question(_can_fireball_cluster, fireball_cluster_leaf, lightning)
+	# Q1: Is target lined up?
+	ability_tree = LeftAI.DecisionNode.question(_is_lined_up, fireball, wait)
 
 func _physics_process(delta: float) -> void:
-	# team_ai is assigned by main.gd after the unit enters the tree
-	if team_ai == null or is_dead:
+	if not GameManager.match_started or GameManager.match_over:
 		return
 	
-	if decision_tree == null:
-		build_decision_tree()
+	# Retreat when at low HP and healer is alive
+	if current_health < RETREAT_HP and _get_healer() != null and fsm.current_state != State.RETREAT:
+		fsm.change_state(State.RETREAT)
 	
-	target = choose_target()
+	fsm.update(delta)
+
+# State Machine Update
+
+# Stands behind fighters until an enemy is close enough to shoot
+func _formation_update() -> void:
+	_move_toward(_get_slot(), 4.0)
+	
+	var nearest_distance: float = _get_nearest_enemy_distance()
+	if nearest_distance <= KITE_RADIUS:
+		fsm.change_state(State.KITE)
+	elif nearest_distance <= STANDOFF_MAX:
+		target = _get_nearest_enemy()
+		fsm.change_state(State.POSITION)
+
+# Moves to the standoff band and lines up with the target
+func _position_update() -> void:
+	if not _update_target():
+		return
+	
+	var to_target: Vector2 = target.position - position
+	_move_toward(_get_standoff_goal(to_target), 4.0)
+	
+	if to_target.length() <= STANDOFF_MAX and absf(to_target.y) <= ALIGN_TOLERANCE:
+		fsm.change_state(State.ATTACK)
+
+# Holds the line and runs the ability tree
+func _attack_update() -> void:
+	if not _update_target():
+		return
+	
+	var to_target: Vector2 = target.position - position
+	# leaves at a wider alignment than it entered at
+	if to_target.length() > STANDOFF_MAX + STANDOFF_MARGIN or absf(to_target.y) > ALIGN_EXIT:
+		fsm.change_state(State.POSITION)
+		return
+	
+	_move_toward(_get_standoff_goal(to_target), 4.0)
+	_run_ability_tree()
+
+# Backs away from the closest enemy while still firing
+func _kite_update() -> void:
+	target = _get_nearest_enemy()
 	if target == null:
-		velocity = Vector2.ZERO
+		fsm.change_state(State.FORMATION)
 		return
 	
-	dir = target.position - position
+	var away: Vector2 = position - target.position
+	if away.length() > KITE_CLEAR_RADIUS:
+		fsm.change_state(State.POSITION)
+		return
 	
-	movement()
-	decision_tree.run()
-	
+	_move_toward(_clamp_arena(position + away.normalized() * KITE_CLEAR_RADIUS), 4.0)
+	_run_ability_tree()
 
-# Targets the nearest enemy
-func choose_target() -> Unit:
-	var nearest: Unit = get_nearest_enemy(position)
-	if nearest != null and position.distance_to(nearest.position) <= KITE_RADIUS:
-		return nearest
+# Walks to the healer and keeps firing at the closest enemy
+func _retreat_update() -> void:
+	var healer: Unit = _get_healer()
+	if healer == null or current_health >= RETURN_HP:
+		fsm.change_state(State.FORMATION)
+		return
 	
-	return nearest
+	target = _get_nearest_enemy()
+	_move_toward(healer.position, 30.0)
+	_run_ability_tree()
 
-# Match the target's y then standoff
-func movement() -> void:
-	var move: Vector2 = Vector2.ZERO
-	var distance: float = dir.length()
-	
-	if absf(dir.y) > MOVE_DEADBAND:
-		move.y = signf(dir.y)
-	
-	if distance > STANDOFF_MAX:
-		move.x = signf(dir.x)
-	elif distance < STANDOFF_MIN:
-		move.x - -signf(dir.x)
-	
-	velocity = move.normalized() * MOVEMENT_SPEED
-	move_and_slide()
+# Decision Tree Leaves
 
-# Wizard Decision Tree
-# Q1 Lined up with target? -> Q2 Is fireball ready and are there 2+ enemies in lined up for it
-# -> Q3 Is lightning ready? -> Q4 Is fireball ready and are there less than 3 enemies?
-func build_decision_tree() -> void:
-	var node_class: GDScript = team_ai.DecisionNode
-	
-	# Leaves
-	var hold: RefCounted = node_class.action(do_nothing)
-	var fireball_cluster: RefCounted = node_class.action(cast_fireball_cluster)
-	var lightning: RefCounted = node_class.action(cast_lightning)
-	var fireball_single: RefCounted = node_class.action(cast_fireball_at_target)
-	
-	# Questions
-	var q4: RefCounted = node_class.question(is_fireball_ready_and_few_enemies, fireball_single, hold)
-	var q3: RefCounted = node_class.question(is_lightning_ready, lightning, q4)
-	var q2: RefCounted = node_class.question(is_fireball_ready_and_cluster, fireball_cluster, q3)
-	var q1: RefCounted = node_class.question(is_lined_up, q2, hold)
-	
-	decision_tree = q1
-
-# Q1: Lined up with Target? 
-func is_lined_up() -> bool:
-	return absf(dir.y) <= ALIGN_TOLERANCE
-
-# Q2: Is fireball rady and 2+ enemies nearby the target
-func is_fireball_ready_and_cluster() -> bool:
-	if not is_fireball_ready():
-		return false
-	
-	var cluster: Array[Unit] = enemies_within(target.position, CLUSTER_RADIUS)
-	if cluster.size() < CLUSTER_MIN_ENEMIES:
-		return false
-	
-	# Aim at the front of the cluster since the fireball explodes on the first enemy it touches
-	var front: Unit = cluster[0]
-	for enemy: Unit in cluster:
-		if position.distance_to(enemy.position) < position.distance_to(front.position):
-			front = enemy
-	
-	fireball_dir = front.position - position
-	return true
-
-# Q3: Is Lightning ready?
-func is_lightning_ready() -> bool:
-	return lightning_timer != null and lightning_timer.is_stopped()
-
-# Q4: Fireball ready and 3 or fewer enemies left?
-func is_fireball_ready_and_few_enemies() -> bool:
-	return is_fireball_ready() and get_enemies().size() <= LAST_ENEMIES
-
-# Leaf: fireball at the front of the cluster
-func cast_fireball_cluster() -> void:
-	fireball_attack(fireball_dir.normalized())
-
-# Leaf: lightning at target
-func cast_lightning() -> void:
-	lightning_attack(dir.normalized())
-
-# Leaf: fireball at a single target
-func cast_fireball_at_target() -> void:
-	fireball_attack(dir.normalized())
-
-# Leaf: Hold fire or wait on a cooldown
-func do_nothing() -> void:
+func _do_nothing() -> void:
 	pass
 
-# Tree Helper
-func is_fireball_ready() -> bool:
-	return fireball_timer != null and fireball_timer.is_stopped()
+func _do_fireball_cluster() -> void:
+	fireball_attack((_get_cluster_front().position - position).normalized())
 
-# Battlefield helper
-# returns the living enemy, units dead units are erased from the array
-func get_enemies() -> Array[Unit]:
-	var source: Array[Unit] = GameManager.left_team_units
-	if team_id == 0:
-		source = GameManager.right_team_units
+func _do_lightning() -> void:
+	lightning_attack(_aim().normalized())
+
+func _do_fireball_single() -> void:
+	fireball_attack(_aim().normalized())
+
+# Decision Tree Questions
+
+func _is_lined_up() -> bool:
+	return absf(_aim().y) <= ALIGN_TOLERANCE
+
+func _can_lightning() -> bool:
+	return lightning_timer.is_stopped()
+
+func _is_fireball_ready() -> bool:
+	return fireball_timer.is_stopped()
+
+func _can_fireball_cluster() -> bool:
+	if not _is_fireball_ready():
+		return false
+	return _enemies_within(target.position, CLUSTER_RADIUS).size() >= 2
+
+func _can_fireball_few_enemies() -> bool:
+	return _is_fireball_ready() and _get_enemies().size() <= LAST_ENEMIES
+
+# the fireball explodes on the first enemy so aim at the member of the targets cluster that is closest
+func _get_cluster_front() -> Unit:
+	var front: Unit = target
+	for enemy in _enemies_within(target.position, CLUSTER_RADIUS):
+		if position.distance_to(enemy.position) < position.distance_to(front.position):
+			front = enemy
+	return front
+
+# Helper Methods
+
+# Shared checks for position and attack, returns false if the state changed
+# keeps the same target until it dies
+func _update_target() -> bool:
+	if _get_nearest_enemy_distance() <= KITE_RADIUS:
+		fsm.change_state(State.KITE)
+		return false
 	
-	var living: Array[Unit] = []
-	for enemy: Unit in source:
-		if is_instance_valid(enemy) and not enemy.is_dead:
-			living.append(enemy)
-	return living
-
-# Returns the closest alive enemy to from_position or null if none remain
-func get_nearest_enemy(from_position: Vector2) -> Unit:
-	var nearest: Unit = null
-	var nearest_distance: float = INF
+	if _get_nearest_enemy_distance() > STANDOFF_MAX + STANDOFF_MARGIN:
+		fsm.change_state(State.FORMATION)
+		return false
 	
-	for enemy: Unit in get_enemies():
-		var distance: float = from_position.distance_to(enemy.position)
-		if distance < nearest_distance:
-			nearest_distance = distance
-			nearest = enemy
-	return nearest
+	if not is_instance_valid(target) or target.is_dead:
+		target = _get_nearest_enemy()
+	return target != null
 
-# Returns the living enemies within radius of center
-func enemies_within(center: Vector2, radius: float) -> Array[Unit]:
+# Runs the tree when there is a living target to aim at
+func _run_ability_tree() -> void:
+	if is_instance_valid(target) and not target.is_dead:
+		ability_tree.run()
+
+# Vector from the unit to its target
+func _aim() -> Vector2:
+	return target.position - position
+
+# Matches the target's y and backs it off if closer than the standoff 
+func _get_standoff_goal(to_target: Vector2) -> Vector2:
+	var goal: Vector2 = Vector2(position.x, target.position.y)
+	var distance: float = to_target.length()
+	if distance < STANDOFF_MIN:
+		goal.x -= signf(to_target.x) * (STANDOFF_MIN - distance)
+	return _clamp_arena(goal)
+
+# formation slot behind the fighters
+func _get_slot() -> Vector2:
+	var forward: float = 1.0 if team_id == 0 else -1.0
+	var anchor: Vector2 = _get_centroid(_get_allies())
+	var back_offset: float = 0.0
+	
+	var fighters: Array[Unit] = _get_allies_in_group("fighters")
+	if not fighters.is_empty():
+		anchor = _get_centroid(fighters)
+		back_offset = SLOT_BACK_OFFSET
+	
+	# rank among units of this type cwnters the row on the anchor
+	var mates: Array[Unit] = _get_allies_in_group("wizard")
+	var rank: int = maxi(mates.find(self), 0)
+	var spread: float = (rank - (mates.size() - 1) / 2.0) * SLOT_SPACING
+	
+	return _clamp_arena(Vector2(anchor.x - forward * back_offset, anchor.y + spread))
+
+# Takes the vector and distance to move player
+func _move_toward(goal: Vector2, stop_dist: float) -> void:
+	# calculates direction vector
+	var to_goal: Vector2 = goal - position
+	var dist: float = to_goal.length()
+	var desired_vel: Vector2 = Vector2.ZERO
+	
+	# only moves if needed 
+	if dist > stop_dist:
+		var speed_scale: float = clamp(dist / 20.0, 0.25, 1.0)
+		desired_vel = to_goal.normalized() * MOVEMENT_SPEED * speed_scale
+		
+	# buffer around fighter so near allies don't clump
+	for ally in _get_allies():
+		if ally != self:
+			var diff: Vector2 = position - ally.position
+			var d: float = diff.length()
+			if d > 0.0 and d< 24.0:
+				desired_vel += diff.normalized() * (MOVEMENT_SPEED * 0.5)
+				
+	velocity = desired_vel.limit_length(MOVEMENT_SPEED)
+	move_and_slide()
+
+
+# filters by team and returns living allies
+func _get_allies() -> Array[Unit]:
+	var raw: Array[Unit] = GameManager.left_team_units if team_id == 0 else GameManager.right_team_units
+	var alive: Array[Unit] = []
+	for u in raw:
+		if is_instance_valid(u) and not u.is_dead:
+			alive.append(u)
+	return alive
+
+# filters by team and returns living enemies
+func _get_enemies() -> Array[Unit]:
+	var raw: Array[Unit] = GameManager.right_team_units if team_id == 0 else GameManager.left_team_units
+	var alive: Array[Unit] = []
+	for u in raw:
+		if is_instance_valid(u) and not u.is_dead:
+			alive.append(u)
+	return alive
+
+# returns living allies of one type such as fighters
+func _get_allies_in_group(role: String) -> Array[Unit]:
+	var prefix: String = "left" if team_id == 0 else "right"
 	var found: Array[Unit] = []
-	for enemy: Unit in get_enemies():
-		if center.distance_to(enemy.position) <= radius:
-			found.append(enemy)
+	for u in _get_allies():
+		if u.is_in_group(prefix + " " + role):
+			found.append(u)
 	return found
 
+# filters enemies within a certain radius 
+func _enemies_within(center: Vector2, radius: float) -> Array[Unit]:
+	var result: Array[Unit] = []
+	for e in _get_enemies():
+		if center.distance_to(e.position) <= radius:
+			result.append(e)
+	return result
+
+# loops through all enemies and returns the closest one
+func _get_nearest_enemy() -> Unit:
+	var best: Unit = null
+	var best_dist: float = INF
+	for e in _get_enemies():
+		var d: float = position.distance_to(e.position)
+		if d < best_dist:
+			best_dist = d
+			best = e
+	return best
+
+# distance to the closest enemy or INF when there are none
+func _get_nearest_enemy_distance() -> float:
+	var nearest: Unit = _get_nearest_enemy()
+	if nearest == null:
+		return INF
+	return position.distance_to(nearest.position)
+
+# returns the healer unit or null if it is dead
+func _get_healer() -> Unit:
+	var healers: Array[Unit] = _get_allies_in_group("healer")
+	if healers.is_empty():
+		return null
+	return healers[0]
+
+# Finds the center point of a group of units
+func _get_centroid(units: Array[Unit]) -> Vector2:
+	var sum: Vector2 = Vector2.ZERO
+	for u in units:
+		sum += u.position
+	return sum / float(units.size())
+
+# clamps the movement points to make sure unit stays within boundaries
+func _clamp_arena(pos: Vector2) -> Vector2:
+	return Vector2(clampf(pos.x, 30.0, 1120.0), clampf(pos.y, 40.0, 610.0))
 
 # ====================================================
 # DO NOT MODIFY CODE BELOW.

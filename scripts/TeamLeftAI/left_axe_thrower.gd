@@ -1,156 +1,309 @@
 extends Unit
 
+const LeftAI = preload("res://scripts/TeamLeftAI/left_ai.gd")
+
+enum State { FORMATION, POSITION, ATTACK, KITE, RETREAT}
+
 # Tuning Constants
+const RETREAT_HP: float = 35.0
+const RETURN_HP: float = 70.0
 const ALIGN_TOLERANCE: float = 10.0
+const ALIGN_EXIT: float = 20.0
 const CONE_RANGE: float = 250.0
-const CONE_MIN_ENEMIES: int = 2
 const POINT_BLANK_RANGE: float = 80.0
 const KITE_RADIUS: float = 90.0
+const KITE_CLEAR_RADIUS: float = 130.0
 const STANDOFF_MIN: float = 160.0
 const STANDOFF_MAX: float = 220.0
-const MOVE_DEADBAND: float = 5.0
+const STANDOFF_MARGIN: float = 40.0
+const SLOT_BACK_OFFSET: float = 70.0
+const SLOT_SPACING: float = 40.0
 
+var fsm: LeftAI.StateMachine = LeftAI.StateMachine.new()
+var ability_tree: LeftAI.DecisionNode
 var target: Unit = null
-var dir: Vector2 = Vector2.ZERO
-var decision_tree: RefCounted = null
 
 func _ready() -> void:
-	pass
+	# State Machine
+	fsm.add_state(State.FORMATION, _formation_update)
+	fsm.add_state(State.POSITION, _position_update)
+	fsm.add_state(State.ATTACK, _attack_update)
+	fsm.add_state(State.KITE, _kite_update)
+	fsm.add_state(State.RETREAT, _retreat_update)
+	fsm.change_state(State.FORMATION)
+	
+	# Decision Tree building nodes from the leaves up
+	var wait: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_nothing)
+	var cone_leaf: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_cone_throw)
+	var single_leaf: LeftAI.DecisionNode = LeftAI.DecisionNode.action(_do_single_throw)
+	
+	# Q4: Is Cone ready and target within point blank range?
+	var point_blank: LeftAI.DecisionNode = LeftAI.DecisionNode.question(_can_cone_point_blank, cone_leaf, wait)
+	# Q3: Is the single throw ready?
+	var single: LeftAI.DecisionNode = LeftAI.DecisionNode.question(_can_single_throw, single_leaf, point_blank)
+	# Q2: Is cone ready and 2+ enemies in cone?
+	var cone: LeftAI.DecisionNode = LeftAI.DecisionNode.question(_can_cone_group, cone_leaf, single)
+	# Q1: Is the target lined up?
+	ability_tree = LeftAI.DecisionNode.question(_is_lined_up, cone, wait)
 
 func _physics_process(delta: float) -> void:
-	if team_ai == null or is_dead:
+	if not GameManager.match_started or GameManager.match_over:
 		return
 	
-	if decision_tree == null:
-		build_decision_tree()
+	# Retreat when at low HP and healer is alive
+	if current_health < RETREAT_HP and _get_healer() != null and fsm.current_state != State.RETREAT:
+		fsm.change_state(State.RETREAT)
 	
-	target = choose_target()
+	fsm.update(delta)
+
+# State Machine Update
+
+# Stands behind fighters until an enemy is close enough to shoot
+func _formation_update() -> void:
+	_move_toward(_get_slot(), 4.0)
+	
+	var nearest_distance: float = _get_nearest_enemy_distance()
+	if nearest_distance <= KITE_RADIUS:
+		fsm.change_state(State.KITE)
+	elif nearest_distance <= STANDOFF_MAX:
+		target = _get_nearest_enemy()
+		fsm.change_state(State.POSITION)
+
+# Moves to the standoff band and lines up with the target
+func _position_update() -> void:
+	if not _update_target():
+		return
+	
+	var to_target: Vector2 = target.position - position
+	_move_toward(_get_standoff_goal(to_target), 4.0)
+	
+	if to_target.length() <= STANDOFF_MAX and absf(to_target.y) <= ALIGN_TOLERANCE:
+		fsm.change_state(State.ATTACK)
+
+# Holds the line and runs the ability tree
+func _attack_update() -> void:
+	if not _update_target():
+		return
+	
+	var to_target: Vector2 = target.position - position
+	# leaves at a wider alignment than it entered at
+	if to_target.length() > STANDOFF_MAX + STANDOFF_MARGIN or absf(to_target.y) > ALIGN_EXIT:
+		fsm.change_state(State.POSITION)
+		return
+	
+	_move_toward(_get_standoff_goal(to_target), 4.0)
+	_run_ability_tree()
+
+# Backs away from the closest enemy while still firing
+func _kite_update() -> void:
+	target = _get_nearest_enemy()
 	if target == null:
-		velocity = Vector2.ZERO
+		fsm.change_state(State.FORMATION)
 		return
 	
-	dir = target.position - position
+	var away: Vector2 = position - target.position
+	if away.length() > KITE_CLEAR_RADIUS:
+		fsm.change_state(State.POSITION)
+		return
 	
-	movement()
-	decision_tree.run()
+	_move_toward(_clamp_arena(position + away.normalized() * KITE_CLEAR_RADIUS), 4.0)
+	_run_ability_tree()
 
-# Targets the nearest enemy
-func choose_target() -> Unit:
-	var nearest: Unit = get_nearest_enemy(position)
-	if nearest != null and position.distance_to(nearest.position) <= KITE_RADIUS:
-		return nearest
+# Walks to the healer and keeps firing at the closest enemy
+func _retreat_update() -> void:
+	var healer: Unit = _get_healer()
+	if healer == null or current_health >= RETURN_HP:
+		fsm.change_state(State.FORMATION)
+		return
 	
-	return nearest
+	target = _get_nearest_enemy()
+	_move_toward(healer.position, 30.0)
+	_run_ability_tree()
 
-func movement() -> void:
-	var move: Vector2 = Vector2.ZERO
-	var distance: float = dir.length()
-	
-	if absf(dir.y) > MOVE_DEADBAND:
-		move.y = signf(dir.y)
-	
-	if distance > STANDOFF_MAX:
-		move.x = signf(dir.x)
-	elif distance < STANDOFF_MIN:
-		move.x - -signf(dir.x)
-	
-	velocity = move.normalized() * MOVEMENT_SPEED
-	move_and_slide()
+# Decision Tree Leaves
 
-# Axe thrower decision tree
-# Q1 Is target lined up -> Q2 Is the cone ready and are 2+ enemies in cone range
-# -> Q3 Is the single throw ready? -> Q4 Is cone ready and target within range
-func build_decision_tree() -> void:
-	var node_class: GDScript = team_ai.DecisionNode
-	
-	# Leaves
-	var hold: RefCounted = node_class.action(do_nothing)
-	var cone: RefCounted = node_class.action(throw_cone)
-	var single: RefCounted = node_class.action(throw_single)
-	
-	# Questions
-	var q4: RefCounted = node_class.question(is_cone_ready_and_point_blank, cone, hold)
-	var q3: RefCounted = node_class.question(is_single_ready, single, q4)
-	var q2: RefCounted = node_class.question(is_cone_ready_and_group_in_cone, cone, q3)
-	var q1: RefCounted = node_class.question(is_lined_up, q2, hold)
-	
-	decision_tree = q1
-
-# Q1: Lined up with Target? 
-func is_lined_up() -> bool:
-	return absf(dir.y) <= ALIGN_TOLERANCE
-
-# Q2: Is cone ready and 2+ enemies in the cone?
-func is_cone_ready_and_group_in_cone() -> bool:
-	return is_cone_ready() and count_enemies_in_cone() >= CONE_MIN_ENEMIES
-
-# Q3: Is single throw ready?
-func is_single_ready() -> bool:
-	return attack_timer != null and attack_timer.is_stopped()
-
-# Q4: Is cone ready and target within range
-func is_cone_ready_and_point_blank() -> bool:
-	return is_cone_ready() and dir.length() <= POINT_BLANK_RANGE
-
-# Leaf: Cone throw
-func throw_cone() -> void:
-	cone_throw(dir)
-
-# Leaf: single throw
-func throw_single() -> void:
-	single_throw(dir)
-
-# Leaf: Hold fire or wait on a cooldown
-func do_nothing() -> void:
+func _do_nothing() -> void:
 	pass
 
-# Tree Helper
-func is_cone_ready() -> bool:
-	return special_timer != null and special_timer.is_stopped()
+func _do_cone_throw() -> void:
+	cone_throw(_aim())
 
-# Counts living enemies within CONE_RANGE and within cone_angle of dir
-func count_enemies_in_cone() -> int:
+func _do_single_throw() -> void:
+	single_throw(_aim())
+
+# Decision Tree Questions
+
+func _is_lined_up() -> bool:
+	return absf(_aim().y) <= ALIGN_TOLERANCE
+
+func _can_single_throw() -> bool:
+	return attack_timer.is_stopped()
+
+func _is_cone_ready() -> bool:
+	return special_timer.is_stopped()
+
+func _can_cone_group() -> bool:
+	return _is_cone_ready() and _count_enemies_in_cone() >= 2
+
+func _can_cone_point_blank() -> bool:
+	return _is_cone_ready() and _aim().length() <= POINT_BLANK_RANGE
+
+# Counts living enemies within CONE_RANGE and within cone_angle of the aim
+func _count_enemies_in_cone() -> int:
 	var count: int = 0
 	var half_angle: float = deg_to_rad(cone_angle)
-	
-	for enemy: Unit in enemies_within(position, CONE_RANGE):
-		if absf(dir.angle_to(enemy.position - position)) <= half_angle:
+	var aim: Vector2 = _aim()
+	for enemy in _enemies_within(position, CONE_RANGE):
+		if absf(aim.angle_to(enemy.position - position)) <= half_angle:
 			count += 1
 	
 	return count
 
-# Battlefield helper
-# returns the living enemy, units dead units are erased from the array
-func get_enemies() -> Array[Unit]:
-	var source: Array[Unit] = GameManager.left_team_units
-	if team_id == 0:
-		source = GameManager.right_team_units
-	
-	var living: Array[Unit] = []
-	for enemy: Unit in source:
-		if is_instance_valid(enemy) and not enemy.is_dead:
-			living.append(enemy)
-	return living
+# Helper Methods
 
-# Returns the closest alive enemy to from_position or null if none remain
-func get_nearest_enemy(from_position: Vector2) -> Unit:
-	var nearest: Unit = null
-	var nearest_distance: float = INF
+# Shared checks for position and attack, returns false if the state changed
+# keeps the same target until it dies
+func _update_target() -> bool:
+	if _get_nearest_enemy_distance() <= KITE_RADIUS:
+		fsm.change_state(State.KITE)
+		return false
 	
-	for enemy: Unit in get_enemies():
-		var distance: float = from_position.distance_to(enemy.position)
-		if distance < nearest_distance:
-			nearest_distance = distance
-			nearest = enemy
-	return nearest
+	if _get_nearest_enemy_distance() > STANDOFF_MAX + STANDOFF_MARGIN:
+		fsm.change_state(State.FORMATION)
+		return false
+	
+	if not is_instance_valid(target) or target.is_dead:
+		target = _get_nearest_enemy()
+	return target != null
 
-# Returns the living enemies within radius of center
-func enemies_within(center: Vector2, radius: float) -> Array[Unit]:
+# Runs the tree when there is a living target to aim at
+func _run_ability_tree() -> void:
+	if is_instance_valid(target) and not target.is_dead:
+		ability_tree.run()
+
+# Vector from the unit to its target
+func _aim() -> Vector2:
+	return target.position - position
+
+# Matches the target's y and backs it off if closer than the standoff 
+func _get_standoff_goal(to_target: Vector2) -> Vector2:
+	var goal: Vector2 = Vector2(position.x, target.position.y)
+	var distance: float = to_target.length()
+	if distance < STANDOFF_MIN:
+		goal.x -= signf(to_target.x) * (STANDOFF_MIN - distance)
+	return _clamp_arena(goal)
+
+# formation slot behind the fighters
+func _get_slot() -> Vector2:
+	var forward: float = 1.0 if team_id == 0 else -1.0
+	var anchor: Vector2 = _get_centroid(_get_allies())
+	var back_offset: float = 0.0
+	
+	var fighters: Array[Unit] = _get_allies_in_group("fighter")
+	if not fighters.is_empty():
+		anchor = _get_centroid(fighters)
+		back_offset = SLOT_BACK_OFFSET
+	
+	# rank among units of this type centers the row on the anchor
+	var mates: Array[Unit] = _get_allies_in_group("axe_thrower")
+	var rank: int = maxi(mates.find(self), 0)
+	var spread: float = (rank - (mates.size() - 1) / 2.0) * SLOT_SPACING
+	
+	return _clamp_arena(Vector2(anchor.x - forward * back_offset, anchor.y + spread))
+
+# Takes the vector and distance to move player
+func _move_toward(goal: Vector2, stop_dist: float) -> void:
+	# calculates direction vector
+	var to_goal: Vector2 = goal - position
+	var dist: float = to_goal.length()
+	var desired_vel: Vector2 = Vector2.ZERO
+	
+	# only moves if needed 
+	if dist > stop_dist:
+		var speed_scale: float = clamp(dist / 20.0, 0.25, 1.0)
+		desired_vel = to_goal.normalized() * MOVEMENT_SPEED * speed_scale
+		
+	# buffer around fighter so near allies don't clump
+	for ally in _get_allies():
+		if ally != self:
+			var diff: Vector2 = position - ally.position
+			var d: float = diff.length()
+			if d > 0.0 and d< 24.0:
+				desired_vel += diff.normalized() * (MOVEMENT_SPEED * 0.5)
+				
+	velocity = desired_vel.limit_length(MOVEMENT_SPEED)
+	move_and_slide()
+
+# filters by team and returns living allies
+func _get_allies() -> Array[Unit]:
+	var raw: Array[Unit] = GameManager.left_team_units if team_id == 0 else GameManager.right_team_units
+	var alive: Array[Unit] = []
+	for u in raw:
+		if is_instance_valid(u) and not u.is_dead:
+			alive.append(u)
+	return alive
+
+# filters by team and returns living enemies
+func _get_enemies() -> Array[Unit]:
+	var raw: Array[Unit] = GameManager.right_team_units if team_id == 0 else GameManager.left_team_units
+	var alive: Array[Unit] = []
+	for u in raw:
+		if is_instance_valid(u) and not u.is_dead:
+			alive.append(u)
+	return alive
+
+# returns living allies of one type such as fighters
+func _get_allies_in_group(role: String) -> Array[Unit]:
+	var prefix: String = "left" if team_id == 0 else "right"
 	var found: Array[Unit] = []
-	for enemy: Unit in get_enemies():
-		if center.distance_to(enemy.position) <= radius:
-			found.append(enemy)
+	for u in _get_allies():
+		if u.is_in_group(prefix + " " + role):
+			found.append(u)
 	return found
+
+# filters enemies within a certain radius 
+func _enemies_within(center: Vector2, radius: float) -> Array[Unit]:
+	var result: Array[Unit] = []
+	for e in _get_enemies():
+		if center.distance_to(e.position) <= radius:
+			result.append(e)
+	return result
+
+# loops through all enemies and returns the closest one
+func _get_nearest_enemy() -> Unit:
+	var best: Unit = null
+	var best_dist: float = INF
+	for e in _get_enemies():
+		var d: float = position.distance_to(e.position)
+		if d < best_dist:
+			best_dist = d
+			best = e
+	return best
+
+# distance to the closest enemy or INF when there are none
+func _get_nearest_enemy_distance() -> float:
+	var nearest: Unit = _get_nearest_enemy()
+	if nearest == null:
+		return INF
+	return position.distance_to(nearest.position)
+
+# returns the healer unit or null if it is dead
+func _get_healer() -> Unit:
+	var healers: Array[Unit] = _get_allies_in_group("healer")
+	if healers.is_empty():
+		return null
+	return healers[0]
+
+# Finds the center point of a group of units
+func _get_centroid(units: Array[Unit]) -> Vector2:
+	var sum: Vector2 = Vector2.ZERO
+	for u in units:
+		sum += u.position
+	return sum / float(units.size())
+
+# clamps the movement points to make sure unit stays within boundaries
+func _clamp_arena(pos: Vector2) -> Vector2:
+	return Vector2(clampf(pos.x, 30.0, 1120.0), clampf(pos.y, 40.0, 610.0))
 
 # ====================================================
 # DO NOT MODIFY CODE BELOW.
